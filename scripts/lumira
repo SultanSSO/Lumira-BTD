@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# Launcher Lumira. Dipasang sebagai ~/.local/bin/lumira.
+set -euo pipefail
+
+SELF="$(readlink -f "$0")"
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
+BACKEND="$ROOT/backend"
+FRONTEND="$ROOT/frontend"
+WEB_URL="http://localhost:3000"
+API_URL="http://127.0.0.1:8000"
+PID_FILE="$ROOT/.lumira.pid"
+
+API_PID=""
+WEB_PID=""
+
+say() { printf '%s\n' "$*"; }
+
+open_browser() {
+  if [ "${LUMIRA_NO_OPEN:-0}" = "1" ]; then
+    return 0
+  fi
+  if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    xdg-open "$WEB_URL" >/dev/null 2>&1 || true
+  fi
+}
+
+api_up() { curl -fsS --max-time 1 "$API_URL/api/health" >/dev/null 2>&1; }
+web_up() { curl -s --max-time 2 -o /dev/null "$WEB_URL" 2>/dev/null; }
+is_running() { api_up && web_up; }
+
+port_busy() { ss -ltn 2>/dev/null | grep -q ":$1 "; }
+
+# Setiap layanan dijalankan di process group sendiri (setsid), supaya child
+# process seperti next-server yang diluncurkan npm ikut mati saat stop.
+kill_group() {
+  local pid="$1"
+  [ -z "$pid" ] && return 0
+  kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+}
+
+kill_group_hard() {
+  local pid="$1"
+  [ -z "$pid" ] && return 0
+  kill -KILL "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+}
+
+free_ports() {
+  local p
+  command -v fuser >/dev/null 2>&1 || return 0
+  for p in 8000 3000; do
+    if port_busy "$p"; then
+      say "Membebaskan port $p…"
+      fuser -k "$p/tcp" >/dev/null 2>&1 || true
+    fi
+  done
+  sleep 0.5
+}
+
+cleanup() {
+  local api="$API_PID" web="$WEB_PID"
+  if [ -z "$api" ] && [ -z "$web" ] && [ -f "$PID_FILE" ]; then
+    { read -r api || true; read -r web || true; } < "$PID_FILE"
+  fi
+  if [ -z "$api" ] && [ -z "$web" ]; then
+    rm -f "$PID_FILE"
+    return 0
+  fi
+  kill_group "$api"
+  kill_group "$web"
+  sleep 0.8
+  kill_group_hard "$api"
+  kill_group_hard "$web"
+  free_ports >/dev/null 2>&1 || true
+  rm -f "$PID_FILE"
+  say ""
+  say "Lumira dihentikan."
+}
+
+start() {
+  if is_running; then
+    say "Lumira sudah berjalan di $WEB_URL"
+    open_browser
+    return 0
+  fi
+
+  if [ ! -x "$BACKEND/.venv/bin/uvicorn" ]; then
+    say "Dependensi backend belum ada. Jalankan dulu:" >&2
+    say "  cd \"$ROOT\" && make setup" >&2
+    return 1
+  fi
+  if [ ! -d "$FRONTEND/node_modules" ]; then
+    say "node_modules belum ada. Jalankan dulu:" >&2
+    say "  cd \"$FRONTEND\" && npm install" >&2
+    return 1
+  fi
+  if port_busy 8000 || port_busy 3000; then
+    say "Port 8000 atau 3000 masih dipakai." >&2
+    say "Jalankan 'lumira stop' untuk membersihkan sisa proses, lalu coba lagi." >&2
+    return 1
+  fi
+
+  trap cleanup INT TERM EXIT
+
+  say "Menyiapkan data…"
+  (cd "$BACKEND" && .venv/bin/python -m app.seed >/dev/null)
+
+  say "Menjalankan API…"
+  setsid bash -c "cd \"$BACKEND\" && exec .venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000" \
+    >"$ROOT/.lumira-api.log" 2>&1 &
+  API_PID=$!
+
+  local i
+  for i in $(seq 1 80); do
+    api_up && break
+    if ! kill -0 "$API_PID" 2>/dev/null; then
+      say "API gagal dijalankan. Log: $ROOT/.lumira-api.log" >&2
+      return 1
+    fi
+    sleep 0.25
+  done
+  if ! api_up; then
+    say "API tidak merespons. Log: $ROOT/.lumira-api.log" >&2
+    return 1
+  fi
+
+  say "Menjalankan web…"
+  setsid bash -c "cd \"$FRONTEND\" && exec npm run dev -- --port 3000" \
+    >"$ROOT/.lumira-web.log" 2>&1 &
+  WEB_PID=$!
+
+  for i in $(seq 1 320); do
+    web_up && break
+    if ! kill -0 "$WEB_PID" 2>/dev/null; then
+      say "Web gagal dijalankan. Log: $ROOT/.lumira-web.log" >&2
+      return 1
+    fi
+    sleep 0.25
+  done
+  if ! web_up; then
+    say "Web tidak merespons. Log: $ROOT/.lumira-web.log" >&2
+    return 1
+  fi
+
+  printf '%s\n%s\n' "$API_PID" "$WEB_PID" > "$PID_FILE"
+
+  say ""
+  say "Lumira berjalan"
+  say "  Web   : $WEB_URL"
+  say "  Masuk : $WEB_URL/masuk  (klik 'Masuk sebagai siswa demo')"
+  say "  API   : $API_URL/docs"
+  say ""
+  say "Tekan Ctrl+C untuk berhenti, atau jalankan 'lumira stop' dari terminal lain."
+
+  open_browser
+
+  while kill -0 "$API_PID" 2>/dev/null && kill -0 "$WEB_PID" 2>/dev/null; do
+    sleep 2
+  done
+  say "Salah satu layanan berhenti; menutup semuanya."
+  cleanup
+  trap - INT TERM EXIT
+}
+
+stop() {
+  local api="" web=""
+  if [ -f "$PID_FILE" ]; then
+    { read -r api || true; read -r web || true; } < "$PID_FILE"
+  fi
+  if [ -z "$api" ] && [ -z "$web" ] && ! port_busy 8000 && ! port_busy 3000; then
+    say "Lumira tidak sedang berjalan."
+    rm -f "$PID_FILE"
+    return 0
+  fi
+  kill_group "$api"
+  kill_group "$web"
+  sleep 0.8
+  kill_group_hard "$api"
+  kill_group_hard "$web"
+  free_ports
+  rm -f "$PID_FILE"
+  say "Lumira dihentikan."
+}
+
+status() {
+  if is_running; then
+    say "Lumira berjalan di $WEB_URL"
+    say "API: $API_URL/api/health"
+  elif port_busy 8000 || port_busy 3000; then
+    say "Port 8000/3000 terpakai, tetapi aplikasi tidak merespons normal."
+    say "Jalankan 'lumira stop' untuk membersihkan."
+  else
+    say "Lumira tidak sedang berjalan."
+  fi
+}
+
+case "${1:-start}" in
+  start|up|"") start ;;
+  stop|down) stop ;;
+  status) status ;;
+  restart) stop || true; sleep 1; start ;;
+  logs) tail -n "${2:-40}" "$ROOT/.lumira-api.log" "$ROOT/.lumira-web.log" 2>/dev/null || say "Belum ada log." ;;
+  *)
+    say "Pemakaian: lumira [start|stop|status|restart|logs]" >&2
+    exit 2
+    ;;
+esac

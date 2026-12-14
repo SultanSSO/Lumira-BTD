@@ -1,0 +1,60 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lumira
+      POSTGRES_USER: lumira
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lumira}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lumira -d lumira"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  api:
+    build: ./backend
+    environment:
+      PP_DATABASE_URL: postgresql+psycopg://lumira:${POSTGRES_PASSWORD:-lumira}@db:5432/lumira
+      PP_SECRET_KEY: ${PP_SECRET_KEY:-ubah-secret-ini-minimal-32-karakter}
+      PP_DEV_AUTH: ${PP_DEV_AUTH:-false}
+      PP_SEED_ON_START: "true"
+      PP_FRONTEND_URL: ${PP_FRONTEND_URL:-http://localhost}
+      PP_COOKIE_SECURE: ${PP_COOKIE_SECURE:-false}
+      PP_GOOGLE_CLIENT_ID: ${PP_GOOGLE_CLIENT_ID:-}
+      PP_GOOGLE_CLIENT_SECRET: ${PP_GOOGLE_CLIENT_SECRET:-}
+      PP_GOOGLE_REDIRECT_URI: ${PP_GOOGLE_REDIRECT_URI:-http://localhost/api/auth/google/callback}
+      PP_ADMIN_KEY: ${PP_ADMIN_KEY:-admin-dev}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        API_URL: http://api:8000
+    environment:
+      API_URL: http://api:8000
+    depends_on:
+      - api
+
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - web
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

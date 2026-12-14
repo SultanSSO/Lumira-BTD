@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+backend/.venv/
+backend/.env
+backend/data/*.db
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/.env*.local
+.env
+.lumira.pid
+.lumira-api.log
+.lumira-web.log
+.DS_Store
